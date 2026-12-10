@@ -1,0 +1,69 @@
+
+import os
+import logging
+import asyncio
+
+from dotenv import load_dotenv
+from openai import AsyncOpenAI, APIStatusError
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+
+client = AsyncOpenAI(
+    api_key=os.getenv("AI_TOKEN"),
+    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    timeout=60.0,
+    max_retries=0
+)
+
+MODEL = os.getenv("AI_MODEL", "gemini-4-hydrogen")
+
+
+async def gpt4(question: str):
+    logging.info(f"Sending question to AI: {question}")
+
+    delays = [2, 5, 10]
+
+    for attempt in range(4):
+        try:
+            response = await client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": question
+                    }
+                ],
+            )
+
+            answer = response.choices[0].message.content
+
+            if not answer:
+                logging.warning("Gemini returned an empty response")
+                return "ИИ вернул пустой ответ."
+
+            return answer
+
+        except APIStatusError as e:
+            logging.error(
+                f"Gemini API error: HTTP {e.status_code}; "
+                f"Response: {e.response.text}"
+            )
+
+            if e.status_code == 503 and attempt < 3:
+                delay = delays[attempt]
+                logging.warning(
+                    f"Gemini is temporarily unavailable. "
+                    f"Retrying in {delay} seconds..."
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            break
+
+        except Exception:
+            logging.exception("Unexpected AI error")
+            break
+
+    return "Сервис ИИ временно недоступен. Попробуйте позже."
