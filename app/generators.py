@@ -2,12 +2,11 @@ import os
 import re
 import logging
 import asyncio
-from collections import defaultdict, deque
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, APIStatusError, RateLimitError
 
-from app.data import catalog_items
+from app import memory
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -15,29 +14,24 @@ logging.basicConfig(level=logging.INFO)
 client = AsyncOpenAI(
     api_key=os.getenv("AI_TOKEN"),
     base_url="https://api.groq.com/openai/v1",
-    timeout=60.0,
+    timeout=120.0,
     max_retries=0,
 )
 
 MODEL = os.getenv("AI_MODEL", "qwen/qwen3.8-27b")
 
-# Что бот знает о магазине
-catalog_text = "\n".join(
-    f"- {i['name']}: {i['price']}. {i['description']}" for i in catalog_items
-)
 SYSTEM = {
     "role": "system",
     "content": (
-        "Ты консультант мебельного магазина SleepOn. Отвечай по-русски, "
-        "дружелюбно и кратко. Помогай выбрать кровать из каталога ниже. "
-        "Называй только товары и цены из каталога, ничего не выдумывай. "
-        "Если вопрос не про мебель или данных нет, честно скажи об этом.\n\n"
-        f"Каталог:\n{catalog_text}"
+        "Ты опытный программист-помощник в Telegram. Пиши рабочий, аккуратный код "
+        "и поясняй кратко. Весь код оформляй блоками Markdown с указанием языка, "
+        "например ```python. Не используй заголовки через # и таблицы. "
+        "Отвечай на языке пользователя. Если задача неясна, задай один уточняющий "
+        "вопрос. При правке кода показывай изменённые места, а если файл небольшой, "
+        "целиком. Не выдумывай несуществующие функции и библиотеки: если не уверен, "
+        "так и скажи. Помни контекст разговора."
     ),
 }
-
-# Память: последние 20 сообщений на каждого пользователя
-history = defaultdict(lambda: deque(maxlen=20))
 
 
 def clean(text: str) -> str:
@@ -45,10 +39,10 @@ def clean(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
-async def gpt4(question: str, user_id: int):
-    h = history[user_id]
-    h.append({"role": "user", "content": question})
-    logging.info(f"Sending question to Groq ({MODEL}), user {user_id}")
+async def ask(question: str, user_id: int) -> str:
+    history = await memory.get_history(user_id)
+    messages = [SYSTEM, *history, {"role": "user", "content": question}]
+    logging.info(f"Question to Groq ({MODEL}), user {user_id}, history {len(history)}")
 
     delays = [2, 5, 10]
 
@@ -56,17 +50,20 @@ async def gpt4(question: str, user_id: int):
         try:
             response = await client.chat.completions.create(
                 model=MODEL,
-                messages=[SYSTEM, *h],
-                temperature=0.7,
-                max_completion_tokens=2048,
+                messages=messages,
+                temperature=0.3,
+                max_completion_tokens=4096,
             )
-
-            answer = clean(response.choices[0].message.content or "")
+            choice = response.choices[0]
+            answer = clean(choice.message.content or "")
             if not answer:
                 logging.warning("Groq returned an empty response")
                 break
 
-            h.append({"role": "assistant", "content": answer})
+            await memory.add_exchange(user_id, question, answer)
+
+            if choice.finish_reason == "length":
+                answer += "\n\n⚠️ Ответ обрезан по лимиту. Напишите «продолжай»."
             return answer
 
         except RateLimitError as e:
@@ -87,5 +84,4 @@ async def gpt4(question: str, user_id: int):
             logging.exception("Unexpected Groq error")
             break
 
-    h.pop()  # не оставляем в памяти вопрос без ответа
     return "Сервис ИИ временно недоступен. Попробуйте позже."
